@@ -5,6 +5,7 @@ Press **Ctrl+Shift+A**, hover a window and click (or drag any area), mark it up,
 ## Install (one time)
 1. Install Python 3.9 or newer from python.org. Tick "Add python.exe to PATH".
 2. In Command Prompt run: `pip install pillow`
+   For screen recording also run: `pip install opencv-python numpy`
 3. Double-click `annotator.pyw`. A small window says "Running" and minimizes itself.
    If you used the old version, close it first (open it from the taskbar and click Quit).
 
@@ -40,7 +41,10 @@ Color swatches, "Size" and "Text size" sliders appear when a tool is active. Cli
 - **Screenshot to OCR**: turns the selected area into selectable text.
   - Every word it finds gets a thin blue outline. Drag over text to select it (yellow). Double-click a word to select its line. Dragging on empty space draws a selection rectangle.
   - **Copy text**, **Select all**, **Clear**, **Back to editing**.
+  - **Keep layout** (on by default): the copied text keeps the look of the picture - centered text stays centered, indents are kept, and gaps between blocks become blank lines. Untick it for plain text.
 - **Long screenshot**: select the scrolling part of a page (e.g. a browser window), click Long screenshot. It scrolls the page for you and stitches the frames. Click Done any time (it also stops at the end of the page). A preview opens where you can Copy or Save.
+
+- **Record** (red button): select the area you want to record, click Record. A red frame marks the area and a small bar appears with a timer, **Pause / Resume**, **Stop & save** and **Discard**. Paused time is not in the video. Saves as .mp4 (default folder `Videos\Screen Recordings`). The mouse pointer is drawn in the video, and a ring shows when you hold the left button.
 
 ## OCR requirements
 It uses the text recognition built into Windows 10/11, so nothing extra is needed. It reads the languages installed in Windows (Settings > Time & language > Language & region). If it is not available, it tries Tesseract (`pip install pytesseract` plus the program from https://github.com/UB-Mannheim/tesseract/wiki).
