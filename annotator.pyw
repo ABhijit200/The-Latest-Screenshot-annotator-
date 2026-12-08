@@ -8,6 +8,8 @@ Capture:
 Tools:  Box, Oval, Arrow, Line, Pen, Marker, Text, Text box, Mosaic (box), Mosaic (brush),
         Number markers, Undo / Redo, Pin to screen, Screenshot to OCR (text select),
         Long screenshot (auto scroll + stitch), Screen recording (area + pause), Save as..., Copy.
+Phone:  plug in an Android phone with USB (USB debugging on) and its screen opens on the PC
+        (live, with mouse / keyboard control). Uses scrcpy, which the app can download for you.
 
 Needs:  Python 3.9+  and  Pillow   (pip install pillow)
 Record: also needs  pip install opencv-python numpy   (only for screen recording)
@@ -41,6 +43,8 @@ SAVE_DIR = os.path.join(os.path.expanduser("~"), "Pictures", "Annotated Screensh
 COLORS = ["#ff5252", "#ff9100", "#ffeb3b", "#00c853", "#40c4ff", "#2979ff", "#000000", "#ffffff"]
 UI_FONT = "Segoe UI"
 ACCENT = "#2979ff"
+TOOLS_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                         "ScreenshotAnnotator", "scrcpy")
 VIDEO_DIR = os.path.join(os.path.expanduser("~"), "Videos", "Screen Recordings")
 
 # shared between the background thread and the Tk thread
@@ -582,13 +586,16 @@ def background_watchers(q):
 
     def hotkey_loop():
         MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0002, 0x0004, 0x4000
-        if not u32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x41):
+        ok_a = u32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x41)   # Ctrl+Shift+A
+        ok_m = u32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x4D)   # Ctrl+Shift+M
+        if not ok_a:
             q.put("hotkey_failed")
+        if not (ok_a or ok_m):
             return
         msg = wt.MSG()
         while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
             if msg.message == 0x0312:  # WM_HOTKEY
-                q.put("capture")
+                q.put("phone" if msg.wParam == 2 else "capture")
 
     threading.Thread(target=hotkey_loop, daemon=True).start()
     q.put("ready")
@@ -861,6 +868,96 @@ class RecordBar:
                 subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
             except Exception:
                 pass
+
+
+# --------------------------------------------------------------------------
+# Phone mirroring (Android over USB) using scrcpy + adb
+# --------------------------------------------------------------------------
+def find_phone_tools():
+    """Returns (scrcpy_exe, adb_exe), or (None, None) if scrcpy is not installed yet.
+    Looks in a 'scrcpy' folder next to this script, in the app's download folder, then in PATH."""
+    roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "scrcpy"), TOOLS_DIR]
+    for root in roots:
+        if os.path.isdir(root):
+            for d, _dirs, files in os.walk(root):
+                if "scrcpy.exe" in files and "adb.exe" in files:
+                    return os.path.join(d, "scrcpy.exe"), os.path.join(d, "adb.exe")
+    sc = shutil.which("scrcpy")
+    if sc:
+        adb = os.path.join(os.path.dirname(sc), "adb.exe")
+        if not os.path.exists(adb):
+            adb = shutil.which("adb")
+        if adb:
+            return sc, adb
+    return None, None
+
+
+def parse_adb_devices(text):
+    """'adb devices -l' output -> {serial: (state, model)}"""
+    import re
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("*") or line.startswith("List of"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        m = re.search(r"model:(\S+)", line)
+        out[parts[0]] = (parts[1], m.group(1).replace("_", " ") if m else parts[0])
+    return out
+
+
+def list_devices(adb):
+    r = subprocess.run([adb, "devices", "-l"], stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=15, creationflags=0x08000000)
+    return parse_adb_devices(r.stdout)
+
+
+def download_scrcpy():
+    """Download the latest scrcpy for Windows (it includes adb) into TOOLS_DIR. Returns (ok, message)."""
+    import json
+    import re
+    import struct
+    import urllib.request
+    import zipfile
+    try:
+        arch = "win64" if struct.calcsize("P") == 8 else "win32"
+        req = urllib.request.Request("https://api.github.com/repos/Genymobile/scrcpy/releases/latest",
+                                     headers={"User-Agent": "screenshot-annotator"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.load(r)
+        asset = next(a for a in data["assets"] if re.match(r"scrcpy-%s-.*\.zip$" % arch, a["name"]))
+        os.makedirs(TOOLS_DIR, exist_ok=True)
+        zpath = os.path.join(tempfile.gettempdir(), asset["name"])
+        req = urllib.request.Request(asset["browser_download_url"],
+                                     headers={"User-Agent": "screenshot-annotator"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(zpath, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(TOOLS_DIR)
+        os.remove(zpath)
+        if find_phone_tools()[0]:
+            return True, "scrcpy %s installed." % data.get("tag_name", "")
+        return False, "Downloaded, but scrcpy.exe was not found in the package."
+    except Exception as e:
+        return False, ("Could not download scrcpy (%s).\n\nDownload it by hand from\n"
+                       "https://github.com/Genymobile/scrcpy/releases\nand unzip it into a folder named "
+                       "'scrcpy' next to annotator.pyw." % e)
+
+
+def phone_watcher(app):
+    """Thread: every 2 s ask adb which phones are plugged in and tell the Tk thread."""
+    while True:
+        try:
+            _sc, adb = find_phone_tools()
+            if adb is None:
+                app.q.put(("phone_devices", None))
+            elif app.phone_watch:
+                app.q.put(("phone_devices", list_devices(adb)))
+        except Exception:
+            pass
+        time.sleep(2)
 
 
 # --------------------------------------------------------------------------
@@ -2051,7 +2148,7 @@ class App:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Screenshot Annotator")
-        self.root.geometry("480x300")
+        self.root.geometry("480x470")
         self.root.resizable(False, False)
         self.status = tk.Label(self.root, text="Starting...", font=(UI_FONT, 11, "bold"),
                                wraplength=440, justify="left")
@@ -2064,12 +2161,39 @@ class App:
                       "While choosing the area: Shift switches the color format, C copies the color,\n"
                       "arrow keys move the cursor by 1 pixel. Right-click or Esc cancels." % HOTKEY_LABEL
                  ).pack(padx=16, anchor="w")
-        tk.Button(self.root, text="Quit", width=10, command=self.quit).pack(pady=14)
+        box = tk.LabelFrame(self.root, text=" Phone mirror (Ctrl+Shift+M) ", font=(UI_FONT, 9, "bold"),
+                            padx=10, pady=6)
+        box.pack(fill="x", padx=16, pady=(10, 0))
+        self.phone_status = tk.Label(box, text="Checking for a phone...", font=(UI_FONT, 9, "bold"),
+                                     wraplength=420, justify="left", anchor="w")
+        self.phone_status.pack(fill="x")
+        tk.Label(box, font=(UI_FONT, 8), fg="#555555", wraplength=420, justify="left", anchor="w",
+                 text="Phone: Settings > About > tap Build number 7 times, then Developer options > "
+                      "USB debugging ON. Plug in the USB cable and tap Allow on the phone."
+                 ).pack(fill="x", pady=(2, 4))
+        prow = tk.Frame(box)
+        prow.pack(fill="x")
+        self.phone_btn = tk.Button(prow, text="Mirror phone now", command=self.phone_now, padx=10)
+        self.phone_btn.pack(side="left")
+        self.phone_auto_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(prow, text="Open automatically when a phone is plugged in",
+                       variable=self.phone_auto_var, command=self.phone_auto_changed,
+                       font=(UI_FONT, 9)).pack(side="left", padx=10)
+        tk.Button(self.root, text="Quit", width=10, command=self.quit).pack(pady=12)
         self.root.protocol("WM_DELETE_WINDOW", self.root.iconify)
         self.q = queue.Queue()
         self.overlay = None
         self.long_session = None
         self.recorder = None
+        self.phone_watch = True          # read by the watcher thread
+        self.phone_auto = True
+        self.phones = {}                 # serial -> scrcpy process
+        self.phone_started = {}          # serial -> start time
+        self.phone_seen = set()          # phones that were already plugged in / opened
+        self.phone_warned = set()
+        self.phone_ready = {}            # serial -> model, for phones ready right now
+        self.phone_dl_busy = False
+        threading.Thread(target=phone_watcher, args=(self,), daemon=True).start()
         threading.Thread(target=background_watchers, args=(self.q,), daemon=True).start()
         self.root.after(100, self.poll)
         self.root.after(3000, self.root.iconify)
@@ -2081,12 +2205,20 @@ class App:
                 if isinstance(m, tuple):
                     if m[0] == "long_done":
                         self.long_done(*m[1:])
+                    elif m[0] == "phone_devices":
+                        self.on_devices(m[1])
+                    elif m[0] == "phone_dl":
+                        self.on_download_done(m[1], m[2])
+                    elif m[0] == "phone_exit":
+                        self.on_phone_exit(*m[1:])
                 elif m == "ready":
                     self.status.config(text="Running. Press %s to capture." % HOTKEY_LABEL, fg="#2e7d32")
                 elif m == "hotkey_failed":
                     self.info_note("%s is used by another app, so use Win+Shift+S instead." % HOTKEY_LABEL)
                 elif m == "capture":
                     self.start_capture()
+                elif m == "phone":
+                    self.phone_now()
                 elif m == "clip":
                     self.try_snip(8)
         except queue.Empty:
@@ -2152,6 +2284,108 @@ class App:
             return
         LongView(self, img)
 
+    # ---- phone mirroring ---------------------------------------------------
+    def phone_auto_changed(self):
+        self.phone_auto = self.phone_auto_var.get()
+
+    def on_devices(self, devs):
+        if devs is None:
+            self.phone_ready = {}
+            self.phone_status.config(text="Phone mirroring needs scrcpy (free, about 30 MB).", fg="#c62828")
+            self.phone_btn.config(text="Download scrcpy")
+            return
+        self.phone_btn.config(text="Mirror phone now")
+        ready = {sn: v[1] for sn, v in devs.items() if v[0] == "device"}
+        self.phone_ready = ready
+        for sn, (st, model) in devs.items():
+            if st == "unauthorized" and sn not in self.phone_warned:
+                self.phone_warned.add(sn)
+                self.toast("Unlock your phone and tap 'Allow USB debugging'.")
+        self.phone_warned &= set(devs)
+        self.phone_seen &= set(ready)
+        for sn, model in ready.items():
+            if sn not in self.phone_seen:
+                self.phone_seen.add(sn)
+                if self.phone_auto and sn not in self.phones:
+                    self.start_phone(sn, model)
+        if ready:
+            self.phone_status.config(text="Phone connected: " + ", ".join(ready.values()), fg="#2e7d32")
+        elif any(v[0] == "unauthorized" for v in devs.values()):
+            self.phone_status.config(text="Phone found. Tap 'Allow USB debugging' on the phone.", fg="#ef6c00")
+        else:
+            self.phone_status.config(text="No phone detected. Plug it in with USB.", fg="#444444")
+
+    def phone_now(self):
+        if find_phone_tools()[0] is None:
+            self.start_download()
+            return
+        if not self.phone_ready:
+            self.toast("No phone found. Check the USB cable and that USB debugging is ON.")
+            return
+        for sn, model in self.phone_ready.items():
+            if sn not in self.phones:
+                self.start_phone(sn, model)
+
+    def start_download(self):
+        if self.phone_dl_busy:
+            return
+        from tkinter import messagebox
+        self.root.deiconify()
+        if not messagebox.askyesno("Phone mirroring",
+                                   "Phone mirroring uses scrcpy, a free open-source tool (about 30 MB).\n\n"
+                                   "Download it now from GitHub?", parent=self.root):
+            return
+        self.phone_dl_busy = True
+        self.phone_status.config(text="Downloading scrcpy... please wait", fg="#ef6c00")
+        threading.Thread(target=lambda: self.q.put(("phone_dl",) + download_scrcpy()), daemon=True).start()
+
+    def on_download_done(self, ok, msg):
+        self.phone_dl_busy = False
+        if ok:
+            self.toast(msg + " Plug in your phone (USB debugging ON).")
+        else:
+            from tkinter import messagebox
+            self.root.deiconify()
+            messagebox.showerror("Phone mirroring", msg, parent=self.root)
+
+    def start_phone(self, serial, model=None):
+        pr = self.phones.get(serial)
+        if pr is not None and pr.poll() is None:
+            return
+        scrcpy, adb = find_phone_tools()
+        if not scrcpy:
+            return
+        env = os.environ.copy()
+        env["ADB"] = adb
+        args = [scrcpy, "-s", serial, "--window-title", "Phone - %s" % (model or serial),
+                "--stay-awake", "--max-size", "1600", "--max-fps", "60"]
+        try:
+            proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace",
+                                    creationflags=0x08000000)
+        except Exception as e:
+            self.toast("Could not start scrcpy: %s" % e)
+            return
+        self.phones[serial] = proc
+        self.phone_started[serial] = time.time()
+
+        def watch():
+            tail = []
+            for line in proc.stdout:
+                tail = (tail + [line.rstrip()])[-12:]
+            self.q.put(("phone_exit", serial, proc.wait(), "\n".join(tail)))
+
+        threading.Thread(target=watch, daemon=True).start()
+        self.toast("Mirroring %s" % (model or serial))
+
+    def on_phone_exit(self, serial, code, tail):
+        self.phones.pop(serial, None)
+        ran = time.time() - self.phone_started.pop(serial, 0)
+        if code != 0 and ran < 10 and tail:      # failed at start-up (not just unplugged / closed)
+            from tkinter import messagebox
+            self.root.deiconify()
+            messagebox.showerror("Phone mirroring", "scrcpy stopped:\n\n" + tail, parent=self.root)
+
     def toast(self, msg):
         t = tk.Toplevel(self.root)
         t.overrideredirect(True)
@@ -2164,6 +2398,11 @@ class App:
         t.after(2500, t.destroy)
 
     def quit(self):
+        for pr in list(self.phones.values()):
+            try:
+                pr.terminate()
+            except Exception:
+                pass
         self.root.destroy()
         os._exit(0)
 
