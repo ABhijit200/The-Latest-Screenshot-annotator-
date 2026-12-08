@@ -7,9 +7,10 @@ Capture:
 
 Tools:  Box, Oval, Arrow, Line, Pen, Marker, Text, Text box, Mosaic (box), Mosaic (brush),
         Number markers, Undo / Redo, Pin to screen, Screenshot to OCR (text select),
-        Long screenshot (auto scroll + stitch), Save as..., Copy.
+        Long screenshot (auto scroll + stitch), Screen recording (area + pause), Save as..., Copy.
 
 Needs:  Python 3.9+  and  Pillow   (pip install pillow)
+Record: also needs  pip install opencv-python numpy   (only for screen recording)
 OCR:    uses the text recognition built into Windows 10/11 (nothing extra to install).
         Falls back to Tesseract (pip install pytesseract + the Tesseract program).
 Run:    double-click annotator.pyw   (or:  pythonw annotator.pyw)
@@ -40,6 +41,7 @@ SAVE_DIR = os.path.join(os.path.expanduser("~"), "Pictures", "Annotated Screensh
 COLORS = ["#ff5252", "#ff9100", "#ffeb3b", "#00c853", "#40c4ff", "#2979ff", "#000000", "#ffffff"]
 UI_FONT = "Segoe UI"
 ACCENT = "#2979ff"
+VIDEO_DIR = os.path.join(os.path.expanduser("~"), "Videos", "Screen Recordings")
 
 # shared between the background thread and the Tk thread
 STATE = {"armed_until": 0.0, "ignore_seq": -1}
@@ -384,6 +386,87 @@ def extract_words(img):
     return [], "Could not read text from this screenshot.\n\n" + "\n".join(errors)
 
 
+def layout_text(words, idxs):
+    """Rebuild the text of the chosen OCR words so it keeps the look of the screenshot:
+    centered text stays centered, indents and wide gaps are kept, and paragraph gaps
+    become blank lines. Spacing is approximate (the picture uses a proportional font)."""
+    chosen = [words[i] for i in sorted(idxs)]
+    if not chosen:
+        return ""
+    by_line = {}
+    for w in chosen:
+        by_line.setdefault(w["line"], []).append(w)
+    lines = []
+    for ws in by_line.values():
+        ws.sort(key=lambda w: w["box"][0])
+        lines.append({
+            "words": ws,
+            "x0": min(w["box"][0] for w in ws), "x1": max(w["box"][2] for w in ws),
+            "y0": min(w["box"][1] for w in ws), "y1": max(w["box"][3] for w in ws),
+            "text": " ".join(w["text"] for w in ws)})
+    # merge OCR lines that sit on the same visual row (e.g. two columns), then sort top to bottom
+    lines.sort(key=lambda l: (l["y0"] + l["y1"]) / 2)
+    rows = []
+    for l in lines:
+        if rows:
+            r = rows[-1]
+            ov = min(r["y1"], l["y1"]) - max(r["y0"], l["y0"])
+            if ov > 0.6 * min(r["y1"] - r["y0"], l["y1"] - l["y0"]):
+                r["words"] = sorted(r["words"] + l["words"], key=lambda w: w["box"][0])
+                r["x0"], r["x1"] = min(r["x0"], l["x0"]), max(r["x1"], l["x1"])
+                r["y0"], r["y1"] = min(r["y0"], l["y0"]), max(r["y1"], l["y1"])
+                r["text"] = " ".join(w["text"] for w in r["words"])
+                continue
+        rows.append(dict(l))
+    lines = rows
+
+    def median(v):
+        v = sorted(v)
+        return v[len(v) // 2]
+
+    long_lines = [l for l in lines if len(l["text"]) >= 4] or lines
+    cw = max(2.0, median([(l["x1"] - l["x0"]) / max(1, len(l["text"])) for l in long_lines]))
+    mh = max(4.0, median([w["box"][3] - w["box"][1] for l in lines for w in l["words"]]))
+
+    # decide: are most lines centered, or left-aligned?
+    tol = max(3 * cw, 6)
+    centers = [(l["x0"] + l["x1"]) / 2 for l in lines]
+    lefts = [l["x0"] for l in lines]
+    mc, ml = median(centers), median(lefts)
+    n_center = sum(1 for c in centers if abs(c - mc) <= tol)
+    n_left = sum(1 for x in lefts if abs(x - ml) <= tol)
+    centered_mode = len(lines) >= 2 and n_center > n_left
+
+    def build(l, start_col):
+        out, col, prev_x1 = "", start_col, None
+        for w in l["words"]:
+            if prev_x1 is None:
+                sp = 0
+            else:
+                gap = w["box"][0] - prev_x1
+                sp = max(1, int(round(gap / cw))) if gap > 2.5 * cw else 1
+            out += " " * sp + w["text"]
+            prev_x1 = w["box"][2]
+        return " " * max(0, start_col) + out
+
+    cols = []
+    for l, c in zip(lines, centers):
+        if centered_mode and abs(c - mc) <= tol:
+            cols.append(int(round(c / cw - len(l["text"]) / 2.0)))
+        else:
+            cols.append(int(round(l["x0"] / cw)))
+    base = min(cols)
+    out, prev = [], None
+    for l, col in zip(lines, cols):
+        if prev is not None:
+            gap = l["y0"] - prev["y1"]
+            if gap > 0.8 * mh:
+                out.extend([""] * (2 if gap > 4 * mh else 1))
+        out.append(build(l, min(col - base, 160)).rstrip())
+        prev = l
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------------------
 # Windows helpers: clipboard, window list, saving
 # --------------------------------------------------------------------------
@@ -528,6 +611,259 @@ def background_watchers(q):
 
 
 # --------------------------------------------------------------------------
+# Screen recording (area + pause).  Needs: pip install opencv-python numpy
+# --------------------------------------------------------------------------
+def hide_from_capture(win):
+    """Keep a window (the record bar) out of the recording (Windows 10 2004+)."""
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetAncestor(win.winfo_id(), 2) or win.winfo_id()
+        ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11)  # WDA_EXCLUDEFROMCAPTURE
+    except Exception:
+        pass
+
+
+def save_video(tmp_path, parent=None):
+    """Ask where to save the finished recording. Returns the path or None."""
+    name = datetime.now().strftime("screen-%Y%m%d-%H%M%S.mp4")
+    try:
+        os.makedirs(VIDEO_DIR, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(
+            parent=parent, initialdir=VIDEO_DIR, initialfile=name, defaultextension=".mp4",
+            filetypes=[("MP4 video", "*.mp4")])
+    except Exception:
+        path = os.path.join(VIDEO_DIR, name)
+    if not path:
+        return None
+    shutil.move(tmp_path, path)
+    return path
+
+
+class Recorder:
+    """Grabs the chosen screen area ~15 times a second into an .mp4 file.
+    While paused nothing is written, so the video simply skips that time."""
+    FPS = 15
+
+    def __init__(self, region, path):
+        import cv2
+        import numpy
+        self.cv2, self.np = cv2, numpy
+        x0, y0, x1, y1 = region
+        self.w, self.h = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2     # video needs even sizes
+        self.region = (x0, y0, x0 + self.w, y0 + self.h)
+        self.writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self.FPS, (self.w, self.h))
+        if not self.writer.isOpened():
+            raise RuntimeError("Could not create the video file.")
+        self.paused = False
+        self.stopping = False
+        self.frames = 0
+        self.active = 0.0          # seconds recorded (pauses not counted)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopping = True
+        self.thread.join(timeout=5)
+        try:
+            self.writer.release()
+        except Exception:
+            pass
+
+    def _cursor(self, img):
+        try:
+            import ctypes.wintypes as wt
+            pt = wt.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            cx, cy = pt.x - self.region[0], pt.y - self.region[1]
+            if not (0 <= cx < self.w and 0 <= cy < self.h):
+                return
+            d = ImageDraw.Draw(img)
+            if ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000:     # left button held
+                d.ellipse((cx - 16, cy - 16, cx + 16, cy + 16), outline="#ffd600", width=3)
+            d.polygon([(cx, cy), (cx, cy + 17), (cx + 4, cy + 13), (cx + 8, cy + 20),
+                       (cx + 11, cy + 18), (cx + 7, cy + 11), (cx + 12, cy + 11)],
+                      fill="white", outline="black")
+        except Exception:
+            pass
+
+    def _run(self):
+        period = 1.0 / self.FPS
+        t_prev = time.perf_counter()
+        while not self.stopping:
+            now = time.perf_counter()
+            if self.paused:
+                t_prev = now
+                time.sleep(0.03)
+                continue
+            self.active += now - t_prev
+            t_prev = now
+            try:
+                img = ImageGrab.grab(bbox=self.region).convert("RGB")
+            except Exception:
+                time.sleep(0.05)
+                continue
+            if img.size != (self.w, self.h):
+                img = img.resize((self.w, self.h))
+            self._cursor(img)
+            frame = self.np.ascontiguousarray(self.np.asarray(img)[:, :, ::-1])   # RGB -> BGR
+            target = int(self.active * self.FPS) + 1       # keep the video in real time
+            while self.frames < target:
+                self.writer.write(frame)
+                self.frames += 1
+            wait = period - (time.perf_counter() - now)
+            if wait > 0:
+                time.sleep(wait)
+
+
+class RecordBar:
+    """Red frame around the area + a small floating bar: timer, Pause / Resume, Stop, Discard."""
+
+    def __init__(self, app, region):
+        self.app = app
+        self.tmp = os.path.join(tempfile.gettempdir(), "annot_rec_%d.mp4" % int(time.time()))
+        self.rec = Recorder(region, self.tmp)
+        x0, y0, x1, y1 = self.rec.region
+        sw, sh = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
+
+        # frame just outside the recorded area (so it is never part of the video)
+        self.strips = []
+        t = 3
+        for gx, gy, gw, gh in ((x0 - t, y0 - t, x1 - x0 + 2 * t, t), (x0 - t, y1, x1 - x0 + 2 * t, t),
+                               (x0 - t, y0, t, y1 - y0), (x1, y0, t, y1 - y0)):
+            s_ = tk.Toplevel(app.root)
+            s_.overrideredirect(True)
+            s_.attributes("-topmost", True)
+            s_.configure(bg="#ff1744")
+            s_.geometry("%dx%d%+d%+d" % (gw, gh, gx, gy))
+            hide_from_capture(s_)
+            self.strips.append(s_)
+
+        bg = "#222222"
+        self.bar = tk.Toplevel(app.root)
+        self.bar.overrideredirect(True)
+        self.bar.attributes("-topmost", True)
+        self.bar.configure(bg="#555555")
+        inner = tk.Frame(self.bar, bg=bg, padx=8, pady=6)
+        inner.pack(padx=1, pady=1)
+        self.lbl = tk.Label(inner, text="\u25CF REC 00:00", bg=bg, fg="#ff5252", width=13,
+                            font=(UI_FONT, 11, "bold"), cursor="fleur")
+        self.lbl.pack(side="left", padx=(0, 8))
+
+        def mk(text, cmd, color):
+            b = tk.Button(inner, text=text, command=cmd, bg=color, fg="white", relief="flat",
+                          activebackground="#555555", activeforeground="white", padx=12, pady=3,
+                          font=(UI_FONT, 10, "bold"))
+            b.pack(side="left", padx=2)
+            return b
+
+        self.pause_btn = mk("\u275A\u275A Pause", self.toggle_pause, "#ef6c00")
+        mk("\u25A0 Stop & save", lambda: self.finish(True), "#2e7d32")
+        mk("\u2715 Discard", self.discard, "#8e2424")
+        self.lbl.bind("<ButtonPress-1>", self._drag_start)
+        self.lbl.bind("<B1-Motion>", self._drag)
+
+        self.bar.update_idletasks()
+        bw, bh = self.bar.winfo_reqwidth(), self.bar.winfo_reqheight()
+        bx = max(4, min((x0 + x1) // 2 - bw // 2, sw - bw - 4))
+        if y1 + t + 10 + bh < sh:
+            by = y1 + t + 10
+        elif y0 - t - 10 - bh > 0:
+            by = y0 - t - 10 - bh
+        else:
+            by = max(4, y1 - bh - 12)        # full-screen area: bar sits inside, hidden from the video
+        self.bar.geometry("+%d+%d" % (bx, by))
+        hide_from_capture(self.bar)
+
+        self.blink = True
+        self.closed = False
+        self.rec.start()
+        self.tick()
+
+    def _drag_start(self, e):
+        self._dx, self._dy = e.x_root - self.bar.winfo_x(), e.y_root - self.bar.winfo_y()
+
+    def _drag(self, e):
+        self.bar.geometry("+%d+%d" % (e.x_root - self._dx, e.y_root - self._dy))
+
+    def tick(self):
+        if self.closed:
+            return
+        sec = int(self.rec.active)
+        stamp = "%02d:%02d" % (sec // 60, sec % 60) if sec < 3600 else "%d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60)
+        if self.rec.paused:
+            self.lbl.config(text="\u275A\u275A PAUSED " + stamp, fg="#ffb300")
+        else:
+            self.blink = not self.blink
+            self.lbl.config(text="%s REC %s" % ("\u25CF" if self.blink else "\u25CB", stamp), fg="#ff5252")
+        self.bar.after(400, self.tick)
+
+    def toggle_pause(self):
+        self.rec.paused = not self.rec.paused
+        self.pause_btn.config(text="\u25B6 Resume" if self.rec.paused else "\u275A\u275A Pause")
+        for s_ in self.strips:
+            s_.configure(bg="#ffb300" if self.rec.paused else "#ff1744")
+
+    def _close_windows(self):
+        self.closed = True
+        for w in self.strips + [self.bar]:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self.app.recorder = None
+
+    def discard(self):
+        was_paused = self.rec.paused
+        self.rec.paused = True
+        from tkinter import messagebox
+        self.bar.attributes("-topmost", False)
+        ok = messagebox.askyesno("Discard recording", "Throw this recording away?", parent=self.bar)
+        self.bar.attributes("-topmost", True)
+        if not ok:
+            self.rec.paused = was_paused
+            return
+        self.rec.stop()
+        try:
+            os.remove(self.tmp)
+        except Exception:
+            pass
+        self._close_windows()
+
+    def finish(self, save):
+        self.rec.stop()
+        for s_ in self.strips:
+            try:
+                s_.destroy()
+            except Exception:
+                pass
+        path = None
+        if save and self.rec.frames > 0:
+            self.bar.attributes("-topmost", False)
+            try:
+                path = save_video(self.tmp, self.bar)
+            except Exception as e:
+                self.app.toast("Could not save the video: %s" % e)
+        if not path:
+            try:
+                os.remove(self.tmp)
+            except Exception:
+                pass
+        self._close_windows()
+        if path:
+            self.app.toast("Recording saved  " + path)
+            try:
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------
 # Capture overlay: select -> edit (like Feishu / Lark)
 # --------------------------------------------------------------------------
 TOOLS = [("rect", "\u25AD Box"), ("ellipse", "\u25EF Oval"), ("arrow", "\u2197 Arrow"),
@@ -574,6 +910,7 @@ class Capture:
         self.lw = 4
         self.fs = 28
         self.fill_var = tk.BooleanVar(value=False)
+        self.keep_layout = tk.BooleanVar(value=True)
         self.editor = None
         self.edit_kind = self.edit_ann = None
         self.edit_pos = (0, 0)
@@ -705,6 +1042,7 @@ class Capture:
         mk(row3, "Pin", self.pin, "#00796b", True, 12)
         self.ocr_btn = mk(row3, "Screenshot to OCR", self.run_ocr, "#6a1b9a", True, 12)
         self.long_btn = mk(row3, "Long screenshot", self.start_long, "#37474f", True, 12)
+        self.rec_btn = mk(row3, "\u25CF Record", self.start_record, "#c62828", True, 12)
         mk(row3, "Save", self.save_file, "#333333", False, 12)
         mk(row3, "\u2715 Cancel", self.cancel, "#8e2424", True, 12)
         mk(row3, "\u2713 Copy", self.copy, "#2e7d32", True, 14)
@@ -718,6 +1056,9 @@ class Capture:
         orow.pack(pady=(6, 0))
         mk(orow, "Select all", self.ocr_select_all, padx=12)
         mk(orow, "Clear", self.ocr_clear, padx=12)
+        tk.Checkbutton(orow, text="Keep layout", variable=self.keep_layout, bg=bg, fg="white",
+                       selectcolor="#555555", activebackground=bg, activeforeground="white",
+                       font=(UI_FONT, 9)).pack(side="left", padx=(2, 6))
         self.copy_text_btn = mk(orow, "Copy text", self.ocr_copy, "#2e7d32", True, 12)
         mk(orow, "Back to editing", self.exit_ocr_mode, padx=12)
         mk(orow, "Cancel", self.cancel, "#8e2424", True, 12)
@@ -727,6 +1068,7 @@ class Capture:
             pass
         else:
             self.long_btn.config(state="disabled")
+            self.rec_btn.config(state="disabled")
 
     def show_panel(self, w):
         for p in (self.panel, self.ocr_panel):
@@ -1344,6 +1686,8 @@ class Capture:
         self.ocr_schedule()
 
     def selected_text(self):
+        if self.keep_layout.get():
+            return layout_text(self.ocr_words, self.sel_words)
         out, last = [], None
         for i in sorted(self.sel_words):
             w = self.ocr_words[i]
@@ -1427,6 +1771,31 @@ class Capture:
         region = self.sel
         self.close()
         self.app.root.after(350, lambda: self.app.start_long(region))
+
+    def start_record(self):
+        if not self.sel or self.snip_mode:
+            return
+        try:
+            import cv2  # noqa: F401
+            import numpy  # noqa: F401
+        except ImportError:
+            from tkinter import messagebox
+            self._dialog = True
+            self.top.attributes("-topmost", False)
+            messagebox.showinfo("Screen recording",
+                                "Screen recording needs two extra packages.\n\n"
+                                "Open Command Prompt and run:\n    pip install opencv-python numpy\n\n"
+                                "then start the annotator again.", parent=self.top)
+            self.top.attributes("-topmost", True)
+            self._dialog = False
+            return
+        self.commit_editor()
+        region = self.sel
+        if region[2] - region[0] < 16 or region[3] - region[1] < 16:
+            self.app.toast("Select a bigger area to record.")
+            return
+        self.close()
+        self.app.root.after(350, lambda: self.app.start_record(region))
 
     def cancel(self):
         self.close()
@@ -1691,7 +2060,7 @@ class App:
                  text="1. Press %s (or Win+Shift+S). Hover a window and click, or drag an area.\n"
                       "2. Resize / move the selection, then pick a tool: box, arrow, text, mosaic, numbers...\n"
                       "3. Click Copy (or press Enter / double-click), then paste with Ctrl+V.\n"
-                      "Also: Pin (float on screen), Screenshot to OCR, Long screenshot, Save.\n"
+                      "Also: Pin, Screenshot to OCR, Long screenshot, Record (area + pause), Save.\n"
                       "While choosing the area: Shift switches the color format, C copies the color,\n"
                       "arrow keys move the cursor by 1 pixel. Right-click or Esc cancels." % HOTKEY_LABEL
                  ).pack(padx=16, anchor="w")
@@ -1700,6 +2069,7 @@ class App:
         self.q = queue.Queue()
         self.overlay = None
         self.long_session = None
+        self.recorder = None
         threading.Thread(target=background_watchers, args=(self.q,), daemon=True).start()
         self.root.after(100, self.poll)
         self.root.after(3000, self.root.iconify)
@@ -1727,7 +2097,7 @@ class App:
         self.status.config(text=self.status.cget("text") + "\n" + text)
 
     def try_snip(self, attempts):
-        if self.overlay or self.long_session:
+        if self.overlay or self.long_session or self.recorder:
             return
         img = None
         try:
@@ -1741,7 +2111,7 @@ class App:
             self.root.after(150, lambda: self.try_snip(attempts - 1))
 
     def start_capture(self):
-        if self.overlay or self.long_session:
+        if self.overlay or self.long_session or self.recorder:
             return
         if self.root.state() == "normal":
             self.root.iconify()
@@ -1761,6 +2131,13 @@ class App:
 
     def start_long(self, region):
         self.long_session = LongShot(self, region)
+
+    def start_record(self, region):
+        try:
+            self.recorder = RecordBar(self, region)
+        except Exception as e:
+            self.recorder = None
+            self.toast("Could not start recording: %s" % e)
 
     def long_done(self, img, cancelled, session):
         try:
