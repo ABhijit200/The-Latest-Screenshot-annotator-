@@ -46,6 +46,15 @@ Color swatches, "Size" and "Text size" sliders appear when a tool is active. Cli
 
 - **Record** (red button): select the area you want to record, click Record. A red frame marks the area and a small bar appears with a timer, **Pause / Resume**, **Stop & save** and **Discard**. Paused time is not in the video. Saves as .mp4 (default folder `Videos\Screen Recordings`). The mouse pointer is drawn in the video, and a ring shows when you hold the left button.
 
+## Phone mirror (Android, like Vysor)
+Shows your phone screen live on the PC, and you can click / type on it with the mouse and keyboard. Rotation and screen changes follow automatically.
+1. On the phone: Settings > About phone > tap **Build number** 7 times. Then Settings > Developer options > turn **USB debugging** ON.
+2. First time only: in the app window click **Download scrcpy** (free, ~30 MB, includes adb). Or unzip scrcpy yourself into a folder named `scrcpy` next to `annotator.pyw`.
+3. Plug in the USB cable and tap **Allow USB debugging** on the phone. The phone window opens by itself (untick "Open automatically" to stop that). **Ctrl+Shift+M** or **Mirror phone now** opens it manually.
+- The phone window is a normal window, so **Ctrl+Shift+A** can capture it, annotate it, OCR it or record it.
+- Close the phone window to stop mirroring. Unplug/replug the phone to open it again automatically.
+- Android 5.0 or newer. Sound is also sent to the PC on Android 11+.
+
 ## OCR requirements
 It uses the text recognition built into Windows 10/11, so nothing extra is needed. It reads the languages installed in Windows (Settings > Time & language > Language & region). If it is not available, it tries Tesseract (`pip install pytesseract` plus the program from https://github.com/UB-Mannheim/tesseract/wiki).
 
@@ -56,4 +65,4 @@ Press Win+R, type `shell:startup`, and put a shortcut to `annotator.pyw` in that
 - If Windows shows its own Snipping Tool editor after a Win+Shift+S snip, you can close it. The annotator opens by itself. Long screenshot and window-snapping need Ctrl+Shift+A mode (a Win+Shift+S snip has no screen behind it).
 - Long screenshot works best on pages that scroll with the mouse wheel and have no sticky headers inside the selected area. If stitching stops early, select just the scrolling part of the page.
 - If a VLC video shows up black, in VLC open Tools > Preferences > Video, set Output to "DirectX (DirectDraw) video output", then restart VLC.
-- Ctrl+Shift+A is optional. If another program uses it, use Win+Shift+S instead.
+- Ctrl+Shift+M (phone mirror) and Ctrl+Shift+A are optional. If another program uses it, use Win+Shift+S instead.
